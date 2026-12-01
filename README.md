@@ -22,7 +22,20 @@ cd toca && cargo build --release
 
 Na tela inicial ficam 5 sugestões (`ytm-local recommend --scope all --json`). O seletor **Tudo / No disco / Na nuvem**
 filtra a origem. Os botões de seta ao lado percorrem as 30 sugestões já buscadas, de 5 em 5, e pedem um lote novo
-quando elas acabam. Tocar um cartão monta a fila a partir dele.
+quando elas acabam. Voltar para o Início depois de ouvir algo também renova a lista. Tocar um cartão monta a fila a
+partir dele.
+
+Abaixo vêm outras fileiras (`ytm-local sections`), que respeitam o mesmo seletor. Cada uma traz até 30 faixas,
+percorridas de 5 em 5 pelas setas, e uma fileira sem material fica escondida.
+
+| Seção | O que mostra |
+| --- | --- |
+| Tocadas recentemente | as últimas ouvidas, sem repetir |
+| Mais ouvidas do mês | repetidas pelo menos 2 vezes em 30 dias |
+| Esquecidas | curtidas de artistas que você ouve, sem tocar no app há 14 dias |
+| Porque você ouviu… | outras curtidas de um artista recente |
+| Para variar | curtidas de artistas fora das últimas faixas |
+| Novas no seu estilo | fora da biblioteca, pela rádio do YT Music (`--online`, precisa de internet) |
 
 ### Tocar
 
@@ -60,16 +73,19 @@ O Vitrola registra o que você ouve, para o perfil e as sugestões melhorarem co
 
 ### Como as sugestões são escolhidas
 
-O `recommend` pontua cada faixa por afinidade com o artista, fonte (curtida > playlist > biblioteca), "favorita
-esquecida" (fora do histórico do YT Music), repetição recente, **saturação** e diversidade de artistas, com um pouco
-de aleatoriedade para não ser sempre a mesma lista. A saturação reduz a chance de uma faixa que você reproduziu
+O `recommend` pontua cada faixa por afinidade com o artista, **momento**, fonte (curtida > playlist > biblioteca),
+"favorita esquecida" (fora do histórico do YT Music), repetição recente, **saturação** e diversidade de artistas, com
+um pouco de aleatoriedade para não ser sempre a mesma lista. O momento dá um bônus aos artistas das últimas 30 faixas
+ouvidas no app, maior para as mais novas e menor para o que veio da fila automática; puladas não contam. A saturação reduz a chance de uma faixa que você reproduziu
 muito nas últimas semanas (janelas de 7 e 30 dias, relativas ao seu ritmo habitual dos últimos 90 dias), e some
 sozinha quando essas reproduções saem da janela. Os parâmetros ainda não foram calibrados com o seu histórico.
 
 ### Memória e capas
 
-- **Capas** não vão para o disco: são buscadas só quando há internet, ficam em memória (até ~300) e, sem rede,
-  aparece um bloco neutro.
+- **Capas** não vão para o disco: são buscadas pela rede e ficam em memória (até ~300). São 6 downloads por vez,
+  começando pelo que acabou de aparecer na tela. Enquanto não chegam, aparece um bloco neutro, e a falha de rede é
+  repetida com espera crescente (ou assim que a conexão volta). Se o endereço salvo não existe mais, usa a miniatura
+  do vídeo.
 - **RAM**: renderizador por software (`GSK_RENDERER=cairo`, use `TOCA_GPU=1` para o padrão do GTK), listas
   virtualizadas, um processo `mpv` por faixa que só existe enquanto toca, interface orientada a eventos (sem
   polling). Medido: ~40 MB de memória própria.

@@ -32,11 +32,23 @@ impl Scope {
     }
 }
 
+#[derive(Clone, Copy, PartialEq)]
+enum Page {
+    Home,
+    Local,
+    Cloud,
+}
+
 enum Msg {
+    Nav(Page),
     Recs(u64, Vec<Track>),
+    Sections(u64, bool, Vec<Section>), // bool: resposta da busca na rede (seção de novidades)
+    PlaySection(usize, usize),
+    PageSection(usize, bool), // true: próximas 5
+    NetworkBack,
     More(Vec<Track>),
     Mpv(u64, MpvEv),
-    Cover(String, Result<Vec<u8>, bool>),
+    Cover(String, Result<Vec<u8>, covers::Fail>),
     Downloaded(String, bool),
     Tick,
     PlayRow { local: bool, pos: u32 },
@@ -143,6 +155,26 @@ struct CardW {
     badge: gtk::Label,
 }
 
+/// Fileiras do Início abaixo do "Ouvir agora", na ordem em que aparecem. A última vem da rede.
+const SECTIONS: [&str; 6] = ["recent", "top", "forgotten", "because", "variety", "new"];
+const NEW_SECTION: usize = SECTIONS.len() - 1;
+
+struct Section {
+    id: String,
+    title: String,
+    subtitle: String,
+    tracks: Vec<Track>,
+}
+
+struct SectionW {
+    root: gtk::Box,
+    title: gtk::Label,
+    subtitle: gtk::Label,
+    cards: Vec<CardW>,
+    prev: gtk::Button,
+    next: gtk::Button,
+}
+
 struct Bar {
     pic: gtk::Picture,
     title: gtk::Label,
@@ -178,6 +210,7 @@ struct ResultsW {
 
 struct Ui {
     cards: Vec<CardW>,
+    sections: Vec<SectionW>,
     local_store: gio::ListStore,
     cloud_store: gio::ListStore,
     local_shelf: gtk::Box,
@@ -185,6 +218,8 @@ struct Ui {
     now: NowW,
     results: ResultsW,
     stack: gtk::Stack,
+    search: gtk::SearchEntry,
+    navs: Vec<(Page, gtk::Button)>,
     bar: Bar,
     progress: gtk::ProgressBar,
     progress_label: gtk::Label,
@@ -216,11 +251,16 @@ struct App {
     idx: usize,
     recs: Vec<Track>,
     rec_page: usize,
+    recs_stale: bool, // o histórico mudou desde a última busca de sugestões
+    sections: Vec<Vec<Track>>, // mesma ordem de SECTIONS
+    sec_page: Vec<usize>,
+    sec_seq: u64,
     seq: u64,
     scope: Scope,
     radio: bool,
     fetching_more: bool,
     now_open: bool,
+    page: Page,
     index: Vec<search::Entry>,
     search_q: String,
     results: Vec<Track>,
@@ -285,7 +325,7 @@ fn set_badge_new(l: &gtk::Label) {
     l.set_text("Nova");
 }
 
-fn make_card(tx: &Tx, i: usize) -> CardW {
+fn make_card(tx: &Tx, msg: impl Fn() -> Msg + 'static) -> CardW {
     let col = gtk::Box::new(gtk::Orientation::Vertical, 8);
     let pic = cover_pic(-1, 110);
     pic.set_halign(gtk::Align::Fill);
@@ -304,9 +344,66 @@ fn make_card(tx: &Tx, i: usize) -> CardW {
     btn.set_visible(false);
     let tx = tx.clone();
     btn.connect_clicked(move |_| {
-        let _ = tx.send_blocking(Msg::PlayCard(i));
+        let _ = tx.send_blocking(msg());
     });
     CardW { btn, pic, title, artist, badge }
+}
+
+fn make_section(tx: &Tx, s: usize) -> SectionW {
+    let root = gtk::Box::new(gtk::Orientation::Vertical, 10);
+    root.set_visible(false);
+    let head = gtk::Box::new(gtk::Orientation::Horizontal, 12);
+    let titles = gtk::Box::new(gtk::Orientation::Vertical, 2);
+    titles.set_hexpand(true);
+    let title = label("", "shelf-title");
+    let subtitle = label("", "dim");
+    titles.append(&title);
+    titles.append(&subtitle);
+    head.append(&titles);
+    let arrow = |icon: &str, tip: &str, forward: bool| {
+        let b = gtk::Button::from_icon_name(icon);
+        b.set_tooltip_text(Some(tip));
+        b.set_valign(gtk::Align::End);
+        let tx = tx.clone();
+        b.connect_clicked(move |_| {
+            let _ = tx.send_blocking(Msg::PageSection(s, forward));
+        });
+        head.append(&b);
+        b
+    };
+    let prev = arrow("go-previous-symbolic", "Anteriores", false);
+    let next = arrow("go-next-symbolic", "Ver mais", true);
+    root.append(&head);
+    let row = gtk::Box::new(gtk::Orientation::Horizontal, 14);
+    row.set_homogeneous(true);
+    let cards: Vec<CardW> = (0..5).map(|i| make_card(tx, move || Msg::PlaySection(s, i))).collect();
+    for c in &cards {
+        c.btn.set_visible(true);
+        row.append(&c.btn);
+    }
+    root.append(&row);
+    SectionW { root, title, subtitle, cards, prev, next }
+}
+
+fn show_section(w: &SectionW, tracks: &[Track], page: usize) {
+    w.root.set_visible(!tracks.is_empty());
+    w.prev.set_sensitive(page > 0);
+    w.next.set_sensitive((page + 1) * 5 < tracks.len());
+    for (i, c) in w.cards.iter().enumerate() {
+        // lugar vazio fica invisível mas ocupa espaço, para os cartões não esticarem
+        let t = tracks.get(page * 5 + i);
+        c.btn.set_opacity(if t.is_some() { 1.0 } else { 0.0 });
+        c.btn.set_sensitive(t.is_some());
+        let Some(t) = t else { continue };
+        c.title.set_text(&t.title);
+        c.artist.set_text(&t.artists);
+        if t.online {
+            set_badge_new(&c.badge);
+        } else {
+            set_badge(&c.badge, t.local, false);
+        }
+        covers::apply(&c.pic, &t.id, &t.thumb, 240);
+    }
 }
 
 /// Estante com ListView virtualizada: só as linhas visíveis existem como widgets.
@@ -591,9 +688,39 @@ fn fill_now(a: &App) {
 }
 
 /// Mostra ou esconde a página; ao esconder, libera a lista e a capa grande da memória.
+fn back_name(a: &App) -> &'static str {
+    if !a.search_q.trim().is_empty() {
+        "search"
+    } else if a.page == Page::Home {
+        "home"
+    } else {
+        "library"
+    }
+}
+
+/// Troca de aba (Início, No disco, Na nuvem): sai da busca e do Agora tocando.
+fn show_page(a: &mut App) {
+    a.ui.local_shelf.set_visible(a.page != Page::Cloud);
+    a.ui.cloud_shelf.set_visible(a.page != Page::Local);
+    for (p, b) in &a.ui.navs {
+        if *p == a.page {
+            b.add_css_class("active");
+        } else {
+            b.remove_css_class("active");
+        }
+    }
+    show_now(a);
+}
+
 fn show_now(a: &mut App) {
-    let back = if a.search_q.trim().is_empty() { "home" } else { "search" };
+    let back = back_name(a);
     a.ui.stack.set_visible_child_name(if a.now_open { "now" } else { back });
+    // renova os cartões só ao voltar para o Início, para não trocarem debaixo do cursor
+    if !a.now_open && back == "home" && a.recs_stale {
+        a.recs_stale = false;
+        request_recs(a);
+        request_sections(a);
+    }
     if a.now_open {
         fill_now(a);
     } else {
@@ -750,23 +877,61 @@ fn refresh_history(a: &App) {
     }));
 }
 
-fn parse_tracks(stdout: &[u8]) -> Vec<Track> {
-    let mut tracks = vec![];
-    if let Ok(serde_json::Value::Array(items)) = serde_json::from_slice(stdout) {
-        for v in items {
-            let s = |k: &str| v[k].as_str().map(String::from);
-            tracks.push(Track {
-                id: s("video_id").unwrap_or_default(),
-                title: s("title").unwrap_or_default(),
-                artists: s("artists").unwrap_or_default(),
-                local: v["local"].as_bool().unwrap_or(false),
-                path: s("path"),
-                thumb: s("thumbnail"),
-                online: v["known"].as_bool() == Some(false),
-            });
-        }
+fn parse_track(v: &serde_json::Value) -> Track {
+    let s = |k: &str| v[k].as_str().map(String::from);
+    Track {
+        id: s("video_id").unwrap_or_default(),
+        title: s("title").unwrap_or_default(),
+        artists: s("artists").unwrap_or_default(),
+        local: v["local"].as_bool().unwrap_or(false),
+        path: s("path"),
+        thumb: s("thumbnail"),
+        online: v["known"].as_bool() == Some(false),
     }
-    tracks
+}
+
+fn parse_tracks(stdout: &[u8]) -> Vec<Track> {
+    match serde_json::from_slice(stdout) {
+        Ok(serde_json::Value::Array(items)) => items.iter().map(parse_track).collect(),
+        _ => vec![],
+    }
+}
+
+fn parse_sections(stdout: &[u8]) -> Vec<Section> {
+    let Ok(serde_json::Value::Array(items)) = serde_json::from_slice(stdout) else { return vec![] };
+    items
+        .iter()
+        .map(|v| {
+            let s = |k: &str| v[k].as_str().unwrap_or_default().to_string();
+            Section {
+                id: s("id"),
+                title: s("title"),
+                subtitle: s("subtitle"),
+                tracks: v["tracks"].as_array().map(|a| a.iter().map(parse_track).collect()).unwrap_or_default(),
+            }
+        })
+        .collect()
+}
+
+/// Roda `ytm-local sections` (bloqueante; chamar fora da thread da interface).
+fn fetch_sections(scope: Scope, online: bool) -> Vec<Section> {
+    let mut cmd = Command::new(db::ytm_cmd());
+    cmd.args(["sections", "--scope", scope.arg(), "-n", &BATCH.to_string(), "--json"]);
+    if online {
+        cmd.arg("--online");
+    }
+    cmd.output().map(|o| parse_sections(&o.stdout)).unwrap_or_default()
+}
+
+/// As seções locais e a de novidades chegam separadas: a rede não atrasa o resto.
+fn request_sections(a: &mut App) {
+    a.sec_seq += 1;
+    for online in [false, true] {
+        let (seq, scope, tx) = (a.sec_seq, a.scope, a.tx.clone());
+        std::thread::spawn(move || {
+            let _ = tx.send_blocking(Msg::Sections(seq, online, fetch_sections(scope, online)));
+        });
+    }
 }
 
 /// Roda `ytm-local recommend` (bloqueante; chamar fora da thread da interface).
@@ -837,6 +1002,7 @@ fn finish_play(a: &mut App, end: &str) {
     if let Some(s) = a.sess.take() {
         if let Some(row) = s.row {
             db::update_play(&a.conn, row, s.listened, s.duration, Some(end));
+            a.recs_stale = true;
         }
     }
 }
@@ -885,15 +1051,82 @@ fn start_queue(a: &mut App, queue: Vec<Track>, idx: usize, start: &'static str) 
     play_current(a, start);
 }
 
+/// Toca o cartão `i` de `list` e monta a fila a partir dele.
+fn play_card(a: &mut App, list: Vec<Track>, i: usize) {
+    let Some(first) = list.get(i).cloned() else { return };
+    a.radio = true;
+    if a.style {
+        // toca já; a fila do mesmo estilo chega em ~1-2 s
+        let (seed, tx) = (first.id.clone(), a.tx.clone());
+        start_queue(a, vec![first], 0, "card");
+        std::thread::spawn(move || {
+            let t = fetch_similar(&seed, BATCH);
+            let _ = tx.send_blocking(Msg::Similar(seed, t));
+        });
+    } else {
+        let mut q = vec![first];
+        q.extend(list.into_iter().enumerate().filter(|(j, _)| *j != i).map(|(_, t)| t));
+        start_queue(a, q, 0, "card");
+    }
+}
+
 fn handle(st: &Rc<RefCell<App>>, msg: Msg) {
     let mut a = st.borrow_mut();
     let a = &mut *a;
     match msg {
+        Msg::Nav(p) => {
+            a.page = p;
+            a.now_open = false;
+            if !a.search_q.is_empty() {
+                a.search_q.clear();
+                a.results.clear();
+                a.ui.results.store.remove_all();
+                a.ui.search.set_text("");
+            }
+            show_page(a);
+        }
         Msg::Recs(seq, tracks) => {
             if seq == a.seq {
                 a.recs = tracks;
                 a.rec_page = 0;
                 show_recs(a);
+            }
+        }
+        Msg::Sections(seq, online, found) => {
+            if seq != a.sec_seq {
+                return;
+            }
+            for (i, id) in SECTIONS.iter().enumerate() {
+                if (i == NEW_SECTION) != online {
+                    continue;
+                }
+                let w = &a.ui.sections[i];
+                let tracks = match found.iter().find(|s| s.id == *id) {
+                    Some(s) => {
+                        w.title.set_text(&s.title);
+                        w.subtitle.set_text(&s.subtitle);
+                        s.tracks.clone()
+                    }
+                    None => vec![],
+                };
+                show_section(w, &tracks, 0);
+                a.sections[i] = tracks;
+                a.sec_page[i] = 0;
+            }
+        }
+        Msg::PlaySection(s, i) => {
+            let list = a.sections[s].clone();
+            play_card(a, list, a.sec_page[s] * 5 + i);
+        }
+        Msg::PageSection(s, forward) => {
+            let last = a.sections[s].len().saturating_sub(1) / 5;
+            let page = a.sec_page[s];
+            a.sec_page[s] = if forward { (page + 1).min(last) } else { page.saturating_sub(1) };
+            show_section(&a.ui.sections[s], &a.sections[s], a.sec_page[s]);
+        }
+        Msg::NetworkBack => {
+            if a.sections[NEW_SECTION].is_empty() {
+                request_sections(a);
             }
         }
         Msg::Cover(id, res) => covers::deliver(id, res),
@@ -940,7 +1173,8 @@ fn handle(st: &Rc<RefCell<App>>, msg: Msg) {
                 a.results.clear();
                 a.ui.results.store.remove_all();
                 if !a.now_open {
-                    a.ui.stack.set_visible_child_name("home");
+                    let back = back_name(a);
+                    a.ui.stack.set_visible_child_name(back);
                 }
             } else {
                 if a.now_open {
@@ -1046,9 +1280,8 @@ fn handle(st: &Rc<RefCell<App>>, msg: Msg) {
         }
         Msg::SetScope(s) => {
             a.scope = s;
-            a.ui.local_shelf.set_visible(s != Scope::Cloud);
-            a.ui.cloud_shelf.set_visible(s != Scope::Local);
             request_recs(a);
+            request_sections(a);
         }
         Msg::RemoveLastPlay => {
             if let Some(p) = db::last_play(&a.conn) {
@@ -1056,6 +1289,7 @@ fn handle(st: &Rc<RefCell<App>>, msg: Msg) {
                     a.removed_plays.push(p);
                 }
             }
+            a.recs_stale = true;
             refresh_history(a);
         }
         Msg::UndoRemovePlay => {
@@ -1064,6 +1298,7 @@ fn handle(st: &Rc<RefCell<App>>, msg: Msg) {
                     a.removed_plays.push(p); // não conseguiu devolver: mantém para tentar de novo
                 }
             }
+            a.recs_stale = true;
             refresh_history(a);
         }
         Msg::PrevRecs => {
@@ -1082,23 +1317,8 @@ fn handle(st: &Rc<RefCell<App>>, msg: Msg) {
             }
         }
         Msg::PlayCard(i) => {
-            let i = a.rec_page * 5 + i;
-            if let Some(first) = a.recs.get(i).cloned() {
-                a.radio = true;
-                if a.style {
-                    // toca já; a fila do mesmo estilo chega em ~1-2 s
-                    let (seed, tx) = (first.id.clone(), a.tx.clone());
-                    start_queue(a, vec![first], 0, "card");
-                    std::thread::spawn(move || {
-                        let t = fetch_similar(&seed, BATCH);
-                        let _ = tx.send_blocking(Msg::Similar(seed, t));
-                    });
-                } else {
-                    let mut q = vec![first];
-                    q.extend(a.recs.iter().enumerate().filter(|(j, _)| *j != i).map(|(_, t)| t.clone()));
-                    start_queue(a, q, 0, "card");
-                }
-            }
+            let list = a.recs.clone();
+            play_card(a, list, a.rec_page * 5 + i);
         }
         Msg::More(tracks) => {
             a.fetching_more = false;
@@ -1309,7 +1529,7 @@ fn build_ui(gapp: &gtk::Application) {
     let titles = gtk::Box::new(gtk::Orientation::Vertical, 2);
     titles.set_hexpand(true);
     titles.append(&label("Ouvir agora", "h1"));
-    titles.append(&label("Só o que você já curtiu. Quem está no disco vem primeiro.", "sub"));
+    titles.append(&label("Pelo que você ouviu por último. Disco primeiro.", "sub"));
     head.append(&titles);
     let seg = gtk::Box::new(gtk::Orientation::Horizontal, 2);
     seg.add_css_class("seg");
@@ -1348,11 +1568,18 @@ fn build_ui(gapp: &gtk::Application) {
 
     let cards_row = gtk::Box::new(gtk::Orientation::Horizontal, 14);
     cards_row.set_homogeneous(true);
-    let cards: Vec<CardW> = (0..5).map(|i| make_card(&tx, i)).collect();
+    let cards: Vec<CardW> = (0..5).map(|i| make_card(&tx, move || Msg::PlayCard(i))).collect();
     for c in &cards {
         cards_row.append(&c.btn);
     }
     main.append(&cards_row);
+    let sections: Vec<SectionW> = (0..SECTIONS.len()).map(|s| make_section(&tx, s)).collect();
+    for s in &sections {
+        main.append(&s.root);
+    }
+    let home = gtk::ScrolledWindow::new();
+    home.set_policy(gtk::PolicyType::Never, gtk::PolicyType::Automatic);
+    home.set_child(Some(&main));
 
     let local_store = gio::ListStore::new::<glib::BoxedAnyObject>();
     let cloud_store = gio::ListStore::new::<glib::BoxedAnyObject>();
@@ -1363,7 +1590,13 @@ fn build_ui(gapp: &gtk::Application) {
     let cloud_shelf = make_shelf("Na nuvem", "precisa de internet", false, &cloud_store, &tx);
     shelves.append(&local_shelf);
     shelves.append(&cloud_shelf);
-    main.append(&shelves);
+    let library = gtk::Box::new(gtk::Orientation::Vertical, 0);
+    library.set_margin_top(26);
+    library.set_margin_bottom(16);
+    library.set_margin_start(28);
+    library.set_margin_end(28);
+    library.set_hexpand(true);
+    library.append(&shelves);
 
     let top = gtk::Box::new(gtk::Orientation::Horizontal, 0);
     top.set_vexpand(true);
@@ -1372,7 +1605,8 @@ fn build_ui(gapp: &gtk::Application) {
     stack.set_hexpand(true);
     stack.set_transition_type(gtk::StackTransitionType::Crossfade);
     stack.set_transition_duration(120);
-    stack.add_named(&main, Some("home"));
+    stack.add_named(&home, Some("home"));
+    stack.add_named(&library, Some("library"));
     stack.add_named(&now.root, Some("now"));
     let results = make_results_page(&tx);
     stack.add_named(&results.root, Some("search"));
@@ -1410,10 +1644,14 @@ fn build_ui(gapp: &gtk::Application) {
     player_bar.add_css_class("player");
     let bpic = cover_pic(44, 44);
     let bt = gtk::Box::new(gtk::Orientation::Vertical, 2);
-    bt.set_size_request(260, -1);
     bt.set_valign(gtk::Align::Center);
+    // largura fixa em caracteres: o texto da faixa não empurra o play nem a barra de progresso
     let btitle = label("Nada tocando", "ctitle");
     let bartist = label("", "dim");
+    for l in [&btitle, &bartist] {
+        l.set_width_chars(30);
+        l.set_max_width_chars(30);
+    }
     bt.append(&btitle);
     bt.append(&bartist);
     let qbtn = gtk::Button::new();
@@ -1426,8 +1664,21 @@ fn build_ui(gapp: &gtk::Application) {
             let _ = tx.send_blocking(Msg::ToggleNow);
         }
     });
+    let pic_click = gtk::GestureClick::new();
+    pic_click.connect_released({
+        let tx = tx.clone();
+        move |_, _, _, _| {
+            let _ = tx.send_blocking(Msg::ToggleNow);
+        }
+    });
+    bpic.add_controller(pic_click);
+    bpic.set_cursor_from_name(Some("pointer"));
+    bpic.set_tooltip_text(Some("Abrir Agora tocando e a fila"));
     let bbadge = label("", "");
     bbadge.set_valign(gtk::Align::Center);
+    bbadge.set_width_chars(17);
+    bbadge.set_max_width_chars(17);
+    bbadge.set_xalign(0.5);
     let mk_btn = |icon: &str, main_btn: bool, msg: fn() -> Msg| {
         let b = gtk::Button::from_icon_name(icon);
         b.add_css_class("pbtn");
@@ -1445,6 +1696,9 @@ fn build_ui(gapp: &gtk::Application) {
     let next = mk_btn("media-skip-forward-symbolic", false, || Msg::Next);
     let cur = label("0:00", "dim");
     let total = label("", "dim");
+    cur.set_width_chars(5);
+    cur.set_xalign(1.0);
+    total.set_width_chars(5);
     let scale = gtk::Scale::with_range(gtk::Orientation::Horizontal, 0.0, 1.0, 1.0);
     scale.set_draw_value(false);
     scale.set_hexpand(true);
@@ -1513,6 +1767,7 @@ fn build_ui(gapp: &gtk::Application) {
         conn,
         ui: Ui {
             cards,
+            sections,
             local_store,
             cloud_store,
             local_shelf,
@@ -1520,6 +1775,8 @@ fn build_ui(gapp: &gtk::Application) {
             now,
             results,
             stack,
+            search: search_entry.clone(),
+            navs: vec![(Page::Home, n_home.clone()), (Page::Local, n_local.clone()), (Page::Cloud, n_cloud.clone())],
             bar: Bar { pic: bpic, title: btitle, artist: bartist, badge: bbadge, play, scale, cur, total, mute: mute_btn },
             progress,
             progress_label,
@@ -1540,11 +1797,16 @@ fn build_ui(gapp: &gtk::Application) {
         removed_plays: vec![],
         sess: None,
         rec_page: 0,
+        recs_stale: false,
+        sections: vec![vec![]; SECTIONS.len()],
+        sec_page: vec![0; SECTIONS.len()],
+        sec_seq: 0,
         seq: 0,
         scope: Scope::All,
         radio: false,
         fetching_more: false,
         now_open: false,
+        page: Page::Home,
         index: vec![],
         search_q: String::new(),
         results: vec![],
@@ -1557,6 +1819,7 @@ fn build_ui(gapp: &gtk::Application) {
         refresh_progress(&a);
         refresh_history(&a);
         request_recs(&mut a);
+        request_sections(&mut a);
     }
 
     // sinais que só enviam mensagens (sem tocar no estado diretamente)
@@ -1568,9 +1831,12 @@ fn build_ui(gapp: &gtk::Application) {
             }
         });
     }
-    n_local.connect_clicked(glib::clone!(#[weak] b_local, move |_| b_local.set_active(true)));
-    n_cloud.connect_clicked(glib::clone!(#[weak] b_cloud, move |_| b_cloud.set_active(true)));
-    n_home.connect_clicked(glib::clone!(#[weak] b_all, move |_| b_all.set_active(true)));
+    for (b, p) in [(&n_home, Page::Home), (&n_local, Page::Local), (&n_cloud, Page::Cloud)] {
+        let tx = tx.clone();
+        b.connect_clicked(move |_| {
+            let _ = tx.send_blocking(Msg::Nav(p));
+        });
+    }
 
     // tudo é orientado a eventos: nenhum timer de polling (só um tique de 5 s para o progresso)
     glib::spawn_future_local({
@@ -1586,6 +1852,14 @@ fn build_ui(gapp: &gtk::Application) {
         move || {
             let _ = tx.send_blocking(Msg::Tick);
             glib::ControlFlow::Continue
+        }
+    });
+    gio::NetworkMonitor::default().connect_network_changed({
+        let tx = tx.clone();
+        move |_, available| {
+            if available {
+                let _ = tx.send_blocking(Msg::NetworkBack);
+            }
         }
     });
     // fechar por sinal (kill, logout, Ctrl+C) também para o áudio e encerra o app

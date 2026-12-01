@@ -12,6 +12,7 @@ from ytmusicapi import YTMusic, setup
 from .db import connect
 from .discover import discover
 from .recommend import recommend_now
+from .sections import local_sections, new_section
 from .search import search as search_tracks
 from .similar import similar as similar_tracks
 from . import genre as genre_mod
@@ -158,6 +159,23 @@ def cmd_discover(args) -> None:
         print(f"{min(args.add, len(top))} adicionadas à fila de download (rode: ytm-local download).")
 
 
+def cmd_sections(args) -> None:
+    conn = connect(DB_FILE)
+    if args.online:
+        if not AUTH_FILE.exists():
+            raise SystemExit("Sem autenticação. Rode: ytm-local auth --from-browser firefox")
+        found = new_section(conn, YTMusic(str(AUTH_FILE)), args.scope, args.n)
+    else:
+        found = local_sections(conn, args.scope, args.n)
+    if args.json:
+        print(json.dumps(found, ensure_ascii=False))
+        return
+    for s in found:
+        print(f"\n{s['title']} ({s['subtitle']})")
+        for t in s["tracks"]:
+            print(f"  {t['artists']} - {t['title']}")
+
+
 def cmd_similar(args) -> None:
     if not AUTH_FILE.exists():
         raise SystemExit("Sem autenticação. Rode: ytm-local auth --from-browser firefox")
@@ -251,6 +269,13 @@ def main() -> None:
     r.add_argument("--json", action="store_true", help="saída para o app")
     r.add_argument("--play", action="store_true", help="toca com mpv e registra como tocadas")
     r.set_defaults(fn=cmd_recommend)
+
+    se = sub.add_parser("sections", help="seções da tela inicial (recentes, esquecidas, para variar...)")
+    se.add_argument("-n", type=int, default=30, help="máximo de faixas por seção")
+    se.add_argument("--scope", choices=["local", "cloud", "all"], default="all")
+    se.add_argument("--online", action="store_true", help="só a seção de novidades (usa a rede)")
+    se.add_argument("--json", action="store_true", help="saída para o app")
+    se.set_defaults(fn=cmd_sections)
 
     dv = sub.add_parser("discover", help="sugere músicas novas com base nas suas favoritas")
     dv.add_argument("--seeds", type=int, default=8, help="quantas favoritas usar como ponto de partida")

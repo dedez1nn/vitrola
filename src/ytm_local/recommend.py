@@ -2,6 +2,7 @@
 
 Sinais usados (todos locais):
 - afinidade com o artista: quantas faixas dele você curtiu/guardou (log, para não viciar);
+- momento: artistas das últimas faixas ouvidas no programa sobem, com peso maior para as mais novas;
 - fonte: curtida > playlist > biblioteca;
 - 'esquecida': está no acervo mas não aparece no histórico recente (modo fresh);
 - repetição: o que o próprio programa já tocou nos últimos dias é penalizado;
@@ -65,6 +66,36 @@ def saturation(conn: sqlite3.Connection) -> dict[str, float]:
     }
 
 
+# momento: quantas faixas distintas recentes contam, e a cada quantas posições o peso cai pela metade
+RECENT_TRACKS = 30
+RECENT_HALF_LIFE = 10
+RECENT_W = 2.0
+RECENT_AUTO_W = 0.5  # a fila automática pesa menos que uma escolha sua, para a sugestão não se alimentar dela mesma
+
+
+def recent_artists(conn: sqlite3.Connection) -> dict[str, float]:
+    """artista -> peso, a partir das últimas faixas distintas que contaram como ouvidas (puladas ficam de fora).
+
+    A recência é pela ordem, não pela data: depois de uns dias sem usar, o último momento continua valendo."""
+    rows = conn.execute(
+        "SELECT p.video_id, p.listened_s, p.duration_s, p.start_reason, COALESCE(t.artists, p.artists) AS artists "
+        "FROM plays p LEFT JOIN tracks t USING (video_id) ORDER BY p.played_at DESC, p.rowid DESC"
+    )
+    weights: Counter = Counter()
+    seen: set[str] = set()
+    for r in rows:
+        if r["video_id"] in seen or (r["listened_s"] is not None and not counted(r["listened_s"], r["duration_s"])):
+            continue
+        weight = 0.5 ** (len(seen) / RECENT_HALF_LIFE)
+        seen.add(r["video_id"])
+        artist = first_artist(r["artists"])
+        if artist:
+            weights[artist] += weight * (RECENT_AUTO_W if r["start_reason"] == "auto" else 1.0)
+        if len(seen) >= RECENT_TRACKS:
+            break
+    return dict(weights)
+
+
 def recommend_now(
     conn: sqlite3.Connection,
     n: int = 10,
@@ -107,6 +138,7 @@ def recommend_now(
 
     has_history = any("history" in s for s in sources.values())
     sat = saturation(conn)
+    recent_weight = recent_artists(conn)
 
     scored = []
     for r in rows:
@@ -118,6 +150,10 @@ def recommend_now(
         score = affinity
         if affinity > 1.0:
             why.append(f"{artist_count[artist]} faixas do artista na biblioteca")
+
+        if artist in recent_weight:
+            score += RECENT_W * math.log1p(recent_weight[artist])
+            why.append("artista que você ouviu há pouco")
 
         base = max(
             (SOURCE_WEIGHT.get(s, PLAYLIST_WEIGHT if s.startswith("playlist:") else 0) for s in srcs),
