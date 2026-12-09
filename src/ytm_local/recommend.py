@@ -6,6 +6,8 @@ Sinais usados (todos locais):
 - fonte: curtida > playlist > biblioteca;
 - 'esquecida': está no acervo mas não aparece no histórico recente (modo fresh);
 - repetição: o que o próprio programa já tocou nos últimos dias é penalizado;
+- horário: artistas que você costuma ouvir nesta parte do dia (madrugada, manhã, tarde, noite) sobem, suavizado
+  para quem tem poucas reproduções;
 - saturação: quanto mais uma faixa foi reproduzida nas últimas semanas (relativo ao seu ritmo), menos ela sobe;
 - diversidade: cada artista escolhido reduz o peso dos próximos;
 - exploração: ruído (Gumbel) controlado por --temperature, para não ser sempre a mesma lista.
@@ -16,6 +18,7 @@ import random
 import re
 import sqlite3
 from collections import Counter
+from datetime import datetime
 
 from .download import MAX_SECONDS
 from .rules import counted
@@ -96,6 +99,50 @@ def recent_artists(conn: sqlite3.Connection) -> dict[str, float]:
     return dict(weights)
 
 
+# horário: peso do bônus, força da suavização (reproduções "virtuais" distribuídas como o seu ritmo geral) e limites
+TIME_W = 1.0
+TIME_K = 5.0
+TIME_MIN, TIME_MAX = -0.5, 1.0
+
+
+def day_period(hour: int) -> str:
+    return "madrugada" if hour < 6 else "manhã" if hour < 12 else "tarde" if hour < 18 else "noite"
+
+
+def time_affinity(conn: sqlite3.Connection, period: str) -> dict[str, float]:
+    """artista -> bônus (log da razão entre a fatia do artista neste período e a sua fatia geral).
+
+    Com K reproduções virtuais no padrão geral, um artista ouvido 2 vezes só de manhã sobe pouco, e um ouvido 20
+    vezes só de manhã sobe bastante. A fila automática pesa metade, como em recent_artists."""
+    rows = conn.execute(
+        "SELECT p.listened_s, p.duration_s, p.start_reason, COALESCE(t.artists, p.artists) AS artists, "
+        "CAST(strftime('%H', datetime(p.played_at, 'localtime')) AS INTEGER) AS hour "
+        "FROM plays p LEFT JOIN tracks t USING (video_id)"
+    ).fetchall()
+    per_artist: dict[str, Counter] = {}
+    overall: Counter = Counter()
+    for r in rows:
+        if r["listened_s"] is not None and not counted(r["listened_s"], r["duration_s"]):
+            continue
+        artist = first_artist(r["artists"])
+        if not artist:
+            continue
+        w = 0.5 if r["start_reason"] == "auto" else 1.0
+        b = day_period(r["hour"])
+        per_artist.setdefault(artist, Counter())[b] += w
+        overall[b] += w
+    total = sum(overall.values())
+    if not total or not overall[period]:
+        return {}
+    p = overall[period] / total
+    out = {}
+    for artist, c in per_artist.items():
+        n = sum(c.values())
+        share = (c[period] + TIME_K * p) / (n + TIME_K)
+        out[artist] = min(TIME_MAX, max(TIME_MIN, math.log(share / p)))
+    return out
+
+
 def recommend_now(
     conn: sqlite3.Connection,
     n: int = 10,
@@ -103,6 +150,7 @@ def recommend_now(
     temperature: float = 0.6,
     rng: random.Random | None = None,
     scope: str = "local",  # local = só no disco | cloud = só nuvem | all = os dois (disco ganha um bônus)
+    now: datetime | None = None,
 ) -> list[dict]:
     rng = rng or random.Random()
     everything = conn.execute(
@@ -139,6 +187,8 @@ def recommend_now(
     has_history = any("history" in s for s in sources.values())
     sat = saturation(conn)
     recent_weight = recent_artists(conn)
+    period = day_period((now or datetime.now()).hour)
+    time_bonus = time_affinity(conn, period)
 
     scored = []
     for r in rows:
@@ -154,6 +204,12 @@ def recommend_now(
         if artist in recent_weight:
             score += RECENT_W * math.log1p(recent_weight[artist])
             why.append("artista que você ouviu há pouco")
+
+        tb = time_bonus.get(artist, 0.0)
+        if abs(tb) > 0.05:
+            score += TIME_W * tb
+            if tb > 0.15:
+                why.append(f"você costuma ouvir de {period}")
 
         base = max(
             (SOURCE_WEIGHT.get(s, PLAYLIST_WEIGHT if s.startswith("playlist:") else 0) for s in srcs),
