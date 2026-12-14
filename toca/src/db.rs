@@ -12,6 +12,8 @@ pub struct Track {
     pub path: Option<String>,
     pub thumb: Option<String>,
     pub online: bool, // resultado do YouTube Music que ainda não está na biblioteca
+    /// de onde a faixa entrou na fila: recommend, radio, secao:<id>, busca, biblioteca (vazio = desconhecida)
+    pub origin: String,
 }
 
 fn home() -> PathBuf {
@@ -40,7 +42,7 @@ pub fn open() -> rusqlite::Result<Connection> {
 }
 
 /// Colunas do histórico detalhado (o `ytm-local` cria as mesmas; aqui cobre o toca novo com banco antigo).
-const PLAYS_EXTRA: [(&str, &str); 7] = [
+const PLAYS_EXTRA: [(&str, &str); 8] = [
     ("listened_s", "REAL"),
     ("duration_s", "REAL"),
     ("start_reason", "TEXT"),
@@ -48,6 +50,7 @@ const PLAYS_EXTRA: [(&str, &str); 7] = [
     ("local", "INTEGER"),
     ("title", "TEXT"),
     ("artists", "TEXT"),
+    ("origin", "TEXT"),
 ];
 
 fn migrate_plays(conn: &Connection) {
@@ -82,6 +85,7 @@ pub fn tracks(conn: &Connection, local: bool) -> Vec<Track> {
             path: if local { r.get(3)? } else { None },
             thumb: r.get(4)?,
             online: false,
+            origin: "biblioteca".into(),
         })
     })
     .map(|rows| rows.flatten().collect())
@@ -112,12 +116,13 @@ pub struct PlayRow {
     pub local: Option<i64>,
     pub title: Option<String>,
     pub artists: Option<String>,
+    pub origin: Option<String>,
 }
 
 /// A última reprodução registrada (com tempo medido; as linhas antigas não entram).
 pub fn last_play(conn: &Connection) -> Option<PlayRow> {
     conn.query_row(
-        "SELECT rowid, video_id, played_at, listened_s, duration_s, start_reason, end_reason, local, title, artists \
+        "SELECT rowid, video_id, played_at, listened_s, duration_s, start_reason, end_reason, local, title, artists, origin \
          FROM plays WHERE listened_s IS NOT NULL ORDER BY rowid DESC LIMIT 1",
         [],
         |r| {
@@ -132,6 +137,7 @@ pub fn last_play(conn: &Connection) -> Option<PlayRow> {
                 local: r.get(7)?,
                 title: r.get(8)?,
                 artists: r.get(9)?,
+                origin: r.get(10)?,
             })
         },
     )
@@ -145,24 +151,24 @@ pub fn delete_play(conn: &Connection, rowid: i64) -> bool {
 /// Devolve a linha ao banco. Tenta o mesmo rowid; se uma reprodução nova já o ocupou, usa outro
 /// (o `played_at` original mantém a ordem no tempo).
 pub fn restore_play(conn: &Connection, p: &PlayRow) -> bool {
-    let cols = "video_id, played_at, listened_s, duration_s, start_reason, end_reason, local, title, artists";
-    let vals = rusqlite::params![p.video_id, p.played_at, p.listened, p.duration, p.start, p.end, p.local, p.title, p.artists];
+    let cols = "video_id, played_at, listened_s, duration_s, start_reason, end_reason, local, title, artists, origin";
+    let vals = rusqlite::params![p.video_id, p.played_at, p.listened, p.duration, p.start, p.end, p.local, p.title, p.artists, p.origin];
     let same = conn.execute(
-        &format!("INSERT INTO plays (rowid, {cols}) VALUES ({}, ?, ?, ?, ?, ?, ?, ?, ?, ?)", p.rowid),
+        &format!("INSERT INTO plays (rowid, {cols}) VALUES ({}, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)", p.rowid),
         vals,
     );
     if same.is_ok() {
         return true;
     }
-    conn.execute(&format!("INSERT INTO plays ({cols}) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)"), vals).is_ok()
+    conn.execute(&format!("INSERT INTO plays ({cols}) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"), vals).is_ok()
 }
 
 /// Abre o registro da reprodução (o recommend já penaliza a faixa a partir daqui). Devolve o rowid.
 /// A linha já nasce com `listened_s`, senão o contador (que conta linhas com tempo medido) ficaria um atrás.
 pub fn start_play(conn: &Connection, t: &Track, reason: &str, listened: f64) -> Option<i64> {
     conn.execute(
-        "INSERT INTO plays (video_id, start_reason, local, title, artists, listened_s) VALUES (?, ?, ?, ?, ?, ?)",
-        rusqlite::params![t.id, reason, t.local as i64, t.title, t.artists, listened],
+        "INSERT INTO plays (video_id, start_reason, local, title, artists, listened_s, origin) VALUES (?, ?, ?, ?, ?, ?, ?)",
+        rusqlite::params![t.id, reason, t.local as i64, t.title, t.artists, listened, (!t.origin.is_empty()).then_some(&t.origin)],
     )
     .ok()?;
     Some(conn.last_insert_rowid())
@@ -206,7 +212,7 @@ mod tests {
     use super::*;
 
     fn track() -> Track {
-        Track { id: "abc".into(), title: "Música".into(), artists: "Fulano".into(), local: true, path: None, thumb: None, online: false }
+        Track { id: "abc".into(), title: "Música".into(), artists: "Fulano".into(), local: true, path: None, thumb: None, online: false, origin: "radio".into() }
     }
 
     #[test]
@@ -247,6 +253,7 @@ mod tests {
         assert!(restore_play(&conn, &ultima));
         let volta = last_play(&conn).unwrap();
         assert_eq!((volta.rowid, volta.listened, volta.end.as_deref(), volta.played_at.as_str()), (row, Some(41.0), Some("skip"), ultima.played_at.as_str()));
+        assert_eq!(volta.origin.as_deref(), Some("radio")); // a origem volta junto
         // rowid ocupado por outra reprodução: restaura com outro rowid, sem perder nenhuma
         assert!(delete_play(&conn, row));
         let nova = start_play(&conn, &track(), "next", 6.0).unwrap();

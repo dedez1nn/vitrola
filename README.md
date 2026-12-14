@@ -64,11 +64,15 @@ O Vitrola registra o que você ouve, para o perfil e as sugestões melhorarem co
 - **Quando grava**: a linha só é criada depois de 5 s realmente ouvidos. Cliques acidentais e erros não entram.
 - **O que grava**: tempo ouvido (pausa e seek não contam), duração, como a faixa começou (cartão, linha da
   biblioteca, busca, fila, próxima, anterior, automática), como terminou (acabou, pulou, trocada, fechou, erro),
-  se tocou do disco, título e artista. O tempo parcial é salvo a cada 5 s, então um travamento perde pouco.
+  se tocou do disco, título, artista e a **origem** (de onde a faixa entrou na fila: `recommend`, `radio`,
+  `secao:<id>`, `busca` ou `biblioteca`). O tempo parcial é salvo a cada 5 s, então um travamento perde pouco.
 - **Contador** na barra lateral: quantas reproduções estão registradas, subindo no instante em que a faixa passa dos
   5 s.
 - **Remover e desfazer**: os dois botões acima do contador apagam a última reprodução registrada e devolvem a que
   foi removida (em pilha, enquanto o app estiver aberto).
+- **Pulo**: terminar por próxima, anterior ou faixa da fila antes de contar; trocar por outra sem ouvir vale meio
+  pulo; fechar o app e erros não contam. `ytm-local stats` mostra a taxa de pulo por origem, semana a semana, para
+  medir se um ajuste nas sugestões ajudou.
 - **Regra de "contou"**: 30 s ou 50% da faixa, o que vier primeiro. Ela vale na leitura (`ytm-local stats` e
   `recommend`), não na gravação, então dá para mudá-la sem perder dado.
 
@@ -138,6 +142,13 @@ uv run ytm-local stats                  # top artistas, taxa de pulo, gênero, h
 
 O gênero é guardado por artista (`artist_tags`), com a fonte de cada tag, e não por reprodução. Assim dá para trocar
 a fonte ou corrigir uma tag e reclassificar todo o histórico.
+
+## Testes
+
+```bash
+uv run pytest           # regras de pulo, pontuação, rádio e stats (banco temporário, sem rede)
+cd toca && cargo test   # migração e histórico no app
+```
 
 ## Limitações conhecidas
 

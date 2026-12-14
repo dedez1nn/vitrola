@@ -62,6 +62,7 @@ PLAYS_EXTRA = [
     ("local", "INTEGER"),        # 1 = tocou do disco
     ("title", "TEXT"),
     ("artists", "TEXT"),
+    ("origin", "TEXT"),          # recommend | radio | secao:<id> | busca | biblioteca | NULL (antes de existir)
 ]
 
 

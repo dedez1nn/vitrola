@@ -887,7 +887,16 @@ fn parse_track(v: &serde_json::Value) -> Track {
         path: s("path"),
         thumb: s("thumbnail"),
         online: v["known"].as_bool() == Some(false),
+        origin: String::new(),
     }
+}
+
+/// Marca de onde as faixas vieram (gravado em `plays.origin` para o `stats` comparar as fontes).
+fn with_origin(mut tracks: Vec<Track>, origin: &str) -> Vec<Track> {
+    for t in &mut tracks {
+        t.origin = origin.to_string();
+    }
+    tracks
 }
 
 fn parse_tracks(stdout: &[u8]) -> Vec<Track> {
@@ -903,11 +912,12 @@ fn parse_sections(stdout: &[u8]) -> Vec<Section> {
         .iter()
         .map(|v| {
             let s = |k: &str| v[k].as_str().unwrap_or_default().to_string();
+            let tracks = v["tracks"].as_array().map(|a| a.iter().map(parse_track).collect()).unwrap_or_default();
             Section {
+                tracks: with_origin(tracks, &format!("secao:{}", s("id"))),
                 id: s("id"),
                 title: s("title"),
                 subtitle: s("subtitle"),
-                tracks: v["tracks"].as_array().map(|a| a.iter().map(parse_track).collect()).unwrap_or_default(),
             }
         })
         .collect()
@@ -939,7 +949,7 @@ fn fetch_recs(scope: Scope, n: usize) -> Vec<Track> {
     Command::new(db::ytm_cmd())
         .args(["recommend", "--scope", scope.arg(), "-n", &n.to_string(), "--json"])
         .output()
-        .map(|o| parse_tracks(&o.stdout))
+        .map(|o| with_origin(parse_tracks(&o.stdout), "recommend"))
         .unwrap_or_default()
 }
 
@@ -948,7 +958,7 @@ fn fetch_similar(id: &str, n: usize) -> Vec<Track> {
     Command::new(db::ytm_cmd())
         .args(["similar", id, "-n", &n.to_string(), "--json"])
         .output()
-        .map(|o| parse_tracks(&o.stdout))
+        .map(|o| with_origin(parse_tracks(&o.stdout), "radio"))
         .unwrap_or_default()
 }
 
@@ -1208,7 +1218,7 @@ fn handle(st: &Rc<RefCell<App>>, msg: Msg) {
             }
         }
         Msg::PlayResult(pos) => {
-            let q: Vec<Track> = a.results.iter().skip(pos as usize).take(100).cloned().collect();
+            let q = with_origin(a.results.iter().skip(pos as usize).take(100).cloned().collect(), "busca");
             if let Some(first) = q.first().cloned() {
                 if a.style {
                     // fila do mesmo estilo da faixa escolhida, não os outros resultados da busca

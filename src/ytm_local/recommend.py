@@ -21,7 +21,7 @@ from collections import Counter
 from datetime import datetime
 
 from .download import MAX_SECONDS
-from .rules import counted
+from .rules import counted, skip_weight
 
 SOURCE_WEIGHT = {"liked": 1.0, "library": 0.3}
 PLAYLIST_WEIGHT = 0.5
@@ -99,19 +99,17 @@ def recent_artists(conn: sqlite3.Connection) -> dict[str, float]:
     return dict(weights)
 
 
-# pulos: quanto cada artista é pulado além do seu normal. Meia-vida das reproduções (o gosto muda), força da
-# suavização (reproduções "virtuais" na sua taxa geral) e peso da troca por outra faixa, um sinal mais fraco que pular
+# pulos: quanto cada artista é pulado além do seu normal. Meia-vida das reproduções (o gosto muda) e força da
+# suavização (reproduções "virtuais" na sua taxa geral). O que é pulo está em rules.skip_weight
 SKIP_HALF_LIFE_DAYS = 90
 SKIP_K = 4.0
-SKIP_REPLACED_W = 0.5
 
 
 def skip_penalty(conn: sqlite3.Connection) -> dict[str, float]:
     """artista -> 0..1, o quanto ele é pulado acima da sua taxa geral de pulos (0 = normal ou menos).
 
-    Pulo = terminou por 'skip' (próxima, anterior, faixa da fila) sem ter contado como ouvida; trocar por outra
-    faixa sem ouvir conta meio pulo. Fechar o app, erro e linhas antigas sem tempo medido ficam de fora. Com K
-    reproduções virtuais na taxa geral, 1 ou 2 pulos mexem pouco; um artista pulado sempre sobe rápido para 1."""
+    Pulo segue rules.skip_weight. Com K reproduções virtuais na taxa geral, 1 ou 2 pulos mexem pouco; um artista
+    pulado sempre sobe rápido para 1."""
     rows = conn.execute(
         "SELECT p.listened_s, p.duration_s, p.end_reason, COALESCE(t.artists, p.artists) AS artists, "
         "julianday('now') - julianday(p.played_at) AS days "
@@ -120,15 +118,9 @@ def skip_penalty(conn: sqlite3.Connection) -> dict[str, float]:
     skips: Counter = Counter()
     total: Counter = Counter()
     for r in rows:
-        heard = counted(r["listened_s"], r["duration_s"])
-        if heard:
-            s = 0.0
-        elif r["end_reason"] == "skip":
-            s = 1.0
-        elif r["end_reason"] == "replaced":
-            s = SKIP_REPLACED_W
-        else:
-            continue  # quit, error, ainda tocando: não diz nada sobre o gosto
+        s = skip_weight(r["listened_s"], r["duration_s"], r["end_reason"])
+        if s is None:
+            continue
         artist = first_artist(r["artists"])
         if not artist:
             continue
