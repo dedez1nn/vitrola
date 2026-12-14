@@ -42,7 +42,10 @@ enum Page {
 enum Msg {
     Nav(Page),
     Recs(u64, Vec<Track>),
-    Sections(u64, bool, Vec<Section>), // bool: resposta da busca na rede (seção de novidades)
+    Sections(u64, bool, Option<usize>, Vec<Section>), // bool: resposta da busca na rede; Option: só essa seção
+    RefreshHome,
+    RefreshRecs,
+    RefreshSection(usize),
     PlaySection(usize, usize),
     PageSection(usize, bool), // true: próximas 5
     NetworkBack,
@@ -371,6 +374,16 @@ fn make_section(tx: &Tx, s: usize) -> SectionW {
         head.append(&b);
         b
     };
+    let reload = gtk::Button::from_icon_name("view-refresh-symbolic");
+    reload.set_tooltip_text(Some("Atualizar esta linha"));
+    reload.set_valign(gtk::Align::End);
+    reload.connect_clicked({
+        let tx = tx.clone();
+        move |_| {
+            let _ = tx.send_blocking(Msg::RefreshSection(s));
+        }
+    });
+    head.append(&reload);
     let prev = arrow("go-previous-symbolic", "Anteriores", false);
     let next = arrow("go-next-symbolic", "Ver mais", true);
     root.append(&head);
@@ -937,11 +950,15 @@ fn fetch_sections(scope: Scope, online: bool) -> Vec<Section> {
 fn request_sections(a: &mut App) {
     a.sec_seq += 1;
     for online in [false, true] {
-        let (seq, scope, tx) = (a.sec_seq, a.scope, a.tx.clone());
-        std::thread::spawn(move || {
-            let _ = tx.send_blocking(Msg::Sections(seq, online, fetch_sections(scope, online)));
-        });
+        spawn_sections(a, online, None);
     }
+}
+
+fn spawn_sections(a: &App, online: bool, only: Option<usize>) {
+    let (seq, scope, tx) = (a.sec_seq, a.scope, a.tx.clone());
+    std::thread::spawn(move || {
+        let _ = tx.send_blocking(Msg::Sections(seq, online, only, fetch_sections(scope, online)));
+    });
 }
 
 /// Roda `ytm-local recommend` (bloqueante; chamar fora da thread da interface).
@@ -1102,12 +1119,12 @@ fn handle(st: &Rc<RefCell<App>>, msg: Msg) {
                 show_recs(a);
             }
         }
-        Msg::Sections(seq, online, found) => {
+        Msg::Sections(seq, online, only, found) => {
             if seq != a.sec_seq {
                 return;
             }
             for (i, id) in SECTIONS.iter().enumerate() {
-                if (i == NEW_SECTION) != online {
+                if (i == NEW_SECTION) != online || only.is_some_and(|o| o != i) {
                     continue;
                 }
                 let w = &a.ui.sections[i];
@@ -1124,6 +1141,13 @@ fn handle(st: &Rc<RefCell<App>>, msg: Msg) {
                 a.sec_page[i] = 0;
             }
         }
+        Msg::RefreshHome => {
+            a.recs_stale = false;
+            request_recs(a);
+            request_sections(a);
+        }
+        Msg::RefreshRecs => request_recs(a),
+        Msg::RefreshSection(s) => spawn_sections(a, s == NEW_SECTION, Some(s)),
         Msg::PlaySection(s, i) => {
             let list = a.sections[s].clone();
             play_card(a, list, a.sec_page[s] * 5 + i);
@@ -1571,9 +1595,33 @@ fn build_ui(gapp: &gtk::Application) {
             let _ = tx.send_blocking(Msg::PrevRecs);
         }
     });
+    let reload_recs = gtk::Button::from_icon_name("view-refresh-symbolic");
+    reload_recs.set_tooltip_text(Some("Atualizar esta linha"));
+    reload_recs.set_valign(gtk::Align::End);
+    reload_recs.connect_clicked({
+        let tx = tx.clone();
+        move |_| {
+            let _ = tx.send_blocking(Msg::RefreshRecs);
+        }
+    });
+    let reload_all = gtk::Button::new();
+    let reload_box = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+    reload_box.append(&gtk::Image::from_icon_name("view-refresh-symbolic"));
+    reload_box.append(&gtk::Label::new(Some("Atualizar tudo")));
+    reload_all.set_child(Some(&reload_box));
+    reload_all.set_tooltip_text(Some("Atualizar todas as linhas do Início"));
+    reload_all.set_valign(gtk::Align::End);
+    reload_all.connect_clicked({
+        let tx = tx.clone();
+        move |_| {
+            let _ = tx.send_blocking(Msg::RefreshHome);
+        }
+    });
+    head.append(&reload_recs);
     head.append(&prev);
     head.append(&refresh);
     head.append(&seg);
+    head.append(&reload_all);
     main.append(&head);
 
     let cards_row = gtk::Box::new(gtk::Orientation::Horizontal, 14);
