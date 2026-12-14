@@ -99,6 +99,57 @@ def recent_artists(conn: sqlite3.Connection) -> dict[str, float]:
     return dict(weights)
 
 
+# pulos: quanto cada artista é pulado além do seu normal. Meia-vida das reproduções (o gosto muda), força da
+# suavização (reproduções "virtuais" na sua taxa geral) e peso da troca por outra faixa, um sinal mais fraco que pular
+SKIP_HALF_LIFE_DAYS = 90
+SKIP_K = 4.0
+SKIP_REPLACED_W = 0.5
+
+
+def skip_penalty(conn: sqlite3.Connection) -> dict[str, float]:
+    """artista -> 0..1, o quanto ele é pulado acima da sua taxa geral de pulos (0 = normal ou menos).
+
+    Pulo = terminou por 'skip' (próxima, anterior, faixa da fila) sem ter contado como ouvida; trocar por outra
+    faixa sem ouvir conta meio pulo. Fechar o app, erro e linhas antigas sem tempo medido ficam de fora. Com K
+    reproduções virtuais na taxa geral, 1 ou 2 pulos mexem pouco; um artista pulado sempre sobe rápido para 1."""
+    rows = conn.execute(
+        "SELECT p.listened_s, p.duration_s, p.end_reason, COALESCE(t.artists, p.artists) AS artists, "
+        "julianday('now') - julianday(p.played_at) AS days "
+        "FROM plays p LEFT JOIN tracks t USING (video_id) WHERE p.listened_s IS NOT NULL"
+    ).fetchall()
+    skips: Counter = Counter()
+    total: Counter = Counter()
+    for r in rows:
+        heard = counted(r["listened_s"], r["duration_s"])
+        if heard:
+            s = 0.0
+        elif r["end_reason"] == "skip":
+            s = 1.0
+        elif r["end_reason"] == "replaced":
+            s = SKIP_REPLACED_W
+        else:
+            continue  # quit, error, ainda tocando: não diz nada sobre o gosto
+        artist = first_artist(r["artists"])
+        if not artist:
+            continue
+        w = 0.5 ** (max(0.0, r["days"] or 0.0) / SKIP_HALF_LIFE_DAYS)
+        skips[artist] += w * s
+        total[artist] += w
+    n = sum(total.values())
+    if not n:
+        return {}
+    g = sum(skips.values()) / n
+    if g >= 1.0:
+        return {}
+    out = {}
+    for artist, t in total.items():
+        rate = (skips[artist] + SKIP_K * g) / (t + SKIP_K)
+        excess = (rate - g) / (1.0 - g)
+        if excess > 0:
+            out[artist] = min(1.0, excess)
+    return out
+
+
 # horário: peso do bônus, força da suavização (reproduções "virtuais" distribuídas como o seu ritmo geral) e limites
 TIME_W = 1.0
 TIME_K = 5.0

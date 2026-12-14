@@ -1,7 +1,8 @@
 """'Mesmo estilo': a fila a partir da rádio do YouTube Music para uma faixa.
 
 O YT Music não expõe gênero por faixa; a rádio de uma música é a recomendação dele por estilo.
-O que já está na sua biblioteca vem primeiro (mantém a ordem da rádio dentro de cada grupo).
+O que já está na sua biblioteca vem primeiro. Dentro de cada grupo vale a ordem da rádio, mas artistas que você
+costuma pular no app recuam até SKIP_SHIFT posições (recommend.skip_penalty).
 """
 
 import sqlite3
@@ -9,6 +10,9 @@ import sqlite3
 from ytmusicapi import YTMusic
 
 from .download import MAX_SECONDS
+from .recommend import first_artist, skip_penalty
+
+SKIP_SHIFT = 30  # posições que um artista sempre pulado (penalidade 1) recua na rádio
 
 
 def _seconds(length: str | None) -> int | None:
@@ -71,5 +75,13 @@ def similar(conn: sqlite3.Connection, yt: YTMusic, video_id: str, n: int = 30, l
     out = annotate(conn, cands)
     if library_only:
         out = [o for o in out if o["known"]]
-    out.sort(key=lambda o: not o["known"])  # estável: biblioteca primeiro, ordem da rádio dentro de cada grupo
+
+    # biblioteca primeiro; dentro de cada grupo, a ordem da rádio, com artistas que você costuma pular recuando
+    penalty = skip_penalty(conn)
+    for i, o in enumerate(out):
+        o["skip_penalty"] = round(penalty.get(first_artist(o["artists"]), 0.0), 3)
+        o["_pos"] = i + SKIP_SHIFT * o["skip_penalty"]
+    out.sort(key=lambda o: (not o["known"], o["_pos"]))
+    for o in out:
+        del o["_pos"]
     return out[:n]

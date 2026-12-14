@@ -172,7 +172,8 @@ def new_section(
         except Exception:  # uma rádio que falha não derruba as outras
             continue
         fresh = [t for t in found if not t["known"] and _song_key(t["title"], t["artists"]) not in owned]
-        radios.append(rng.sample(fresh, len(fresh)))
+        # embaralha, mas artistas que você costuma pular tendem a ficar para o fim
+        radios.append(sorted(fresh, key=lambda t: rng.random() + t["skip_penalty"]))
 
     # intercala as rádios, para a fileira não vir toda de uma faixa só
     mixed = [t for turn in zip_longest(*radios) for t in turn if t]

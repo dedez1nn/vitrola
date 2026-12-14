@@ -46,7 +46,8 @@ percorridas de 5 em 5 pelas setas, e uma fileira sem material fica escondida.
 - **Agora tocando** mostra a capa grande e a fila. Dá para pular para uma faixa, remover da fila ou limpar.
 - **Autoplay**: com a fila acabando, o app busca mais faixas sozinho, então a música não para.
 - **Mesmo estilo** (padrão): ao tocar um cartão ou um resultado de busca, a fila é a rádio do YouTube Music daquela
-  faixa (`ytm-local similar`), com o que já está na sua biblioteca na frente. O YT Music não expõe gênero por faixa,
+  faixa (`ytm-local similar`), com o que já está na sua biblioteca na frente. Artistas que você costuma pular no app
+  recuam na rádio (até 30 posições), sem sumir dela. O YT Music não expõe gênero por faixa,
   então "estilo" é a recomendação dele. Dá para desligar em Agora tocando.
 - **Volume e mudo** ficam na barra do player. O volume é lembrado entre execuções.
 
