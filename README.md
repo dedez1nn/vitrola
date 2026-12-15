@@ -1,4 +1,15 @@
-# Vitrola
+<h1 align="center">Vitrola</h1>
+
+<p align="center">Player da sua biblioteca do <b>YouTube Music</b> que toca do disco ou por streaming e monta a fila sozinho, a partir do que você ouve.</p>
+
+<p align="center">
+  <img src="https://img.shields.io/badge/Rust-GTK4-DEA584?logo=rust&logoColor=white">
+  <img src="https://img.shields.io/badge/Python-3.14-3776AB?logo=python&logoColor=white">
+  <img src="https://img.shields.io/badge/uv-projeto-DE5FE9?logo=uv&logoColor=white">
+  <img src="https://img.shields.io/badge/mpv-reprodu%C3%A7%C3%A3o-691F69?logo=mpv&logoColor=white">
+  <img src="https://img.shields.io/badge/testes-pytest%20%2B%20cargo-0A9EDC?logo=pytest&logoColor=white">
+</p>
+
 
 Player de música local para a sua biblioteca do YouTube Music. Toca do disco ou por streaming, sugere o que ouvir
 agora e aprende com o que você de fato escuta, sem playlists: a fila é montada na hora, a partir de uma faixa de
